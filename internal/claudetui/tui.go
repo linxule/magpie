@@ -1239,11 +1239,13 @@ func pasteable(text string, busy bool) string {
 	// trims a queued message, though, and runs one opening with / as a
 	// command even so, or drops it: that one is marked as the user's
 	// words, as the bridge marks them after a tool's result.
-	if t := strings.TrimLeft(text, " \t\n"); t != "" && strings.ContainsRune("/!#&", rune(t[0])) {
-		if busy {
-			text = userMark + t
-		} else {
-			text = "\n" + t
+	if t := strings.TrimLeftFunc(text, unicode.IsSpace); t != "" {
+		if lead := strings.TrimLeftFunc(t, func(r rune) bool { return unicode.IsSpace(r) || invisible(r) }); lead != "" && strings.ContainsRune("/!#&", rune(lead[0])) {
+			if busy {
+				text = userMark + lead
+			} else {
+				text = "\n" + lead
+			}
 		}
 	}
 	return text
@@ -1278,19 +1280,20 @@ func bidiMark(r rune) bool {
 // exitWords are what Claude Code's prompt takes as asking to leave.
 var exitWords = []string{"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
 
-// heldBare is whether Claude Code 2.1.332 would hold text for review
+// heldBare is whether Claude Code 2.1.332+ would hold text for review
 // after taking any invisible character out of it on Enter, bidi mark or
 // not: text that, trimmed, opens with / or ! or is one of exitWords.
-// Such a message is pasted without its format characters (noFormat).
+// Such a message is pasted without its invisible characters (noFormat).
 func heldBare(text string) bool {
 	t := strings.TrimSpace(strings.Map(noFormat, pasteClean(text)))
 	return t != "" && (t[0] == '/' || t[0] == '!') || slices.Contains(exitWords, t)
 }
 
-// noFormat drops a format character (Unicode Cf: zero-width ones, the
-// word joiner, U+FEFF, tag characters).
+// noFormat drops characters Claude Code's prompt sanitizer may remove
+// (invisible): format, default-ignorable, variation selectors, U+1107F,
+// U+16FE4 and non-whitespace controls.
 func noFormat(r rune) rune {
-	if unicode.Is(unicode.Cf, r) {
+	if invisible(r) {
 		return -1
 	}
 	return r
@@ -1411,7 +1414,7 @@ func charEnd(text string, start, i int) int {
 	for end > start {
 		r, _ := utf8.DecodeRuneInString(text[end:])
 		p, n := utf8.DecodeLastRuneInString(text[:end])
-		if !unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf) && !unicode.In(p, unicode.Cf) {
+		if !unicode.In(r, unicode.Mn, unicode.Mc, unicode.Me, unicode.Cf) && !(0x1160 <= r && r <= 0x11ff) && !unicode.In(p, unicode.Cf) {
 			return end
 		}
 		end -= n
@@ -1531,7 +1534,7 @@ func (s *shim) send(pieces []piece) error {
 		} else {
 			p.text = pasteClean(p.text)
 		}
-		if i == 0 && len(pieces) == 1 && strings.TrimSpace(p.text) == "" {
+		if i == 0 && len(pieces) == 1 && strings.TrimSpace(strings.Map(noFormat, p.text)) == "" {
 			p.text = "."
 		}
 		pasted.WriteString(p.text)
@@ -1784,17 +1787,16 @@ func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 	if text == "" {
 		return after, nil
 	}
-	tail := strings.TrimSpace(text)
-	if i := strings.LastIndexByte(tail, '\n'); i >= 0 {
-		tail = strings.TrimSpace(tail[i+1:])
-	}
-	if r := []rune(tail); len(r) > 16 {
-		tail = string(r[len(r)-16:])
+	tails := shownTails(text)
+	if len(tails) == 0 {
+		return after, nil
 	}
 	shownBy := time.After(wait)
 	for {
-		if n, ok := s.textTaken(tail, after); ok {
-			return n, nil
+		for _, tail := range tails {
+			if n, ok := s.textTaken(tail, after); ok {
+				return n, nil
+			}
 		}
 		select {
 		case <-s.Changed():
@@ -1804,6 +1806,38 @@ func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 		case <-s.Exited():
 			return 0, &messageUntaken{size: len(text), ended: true, exit: s.Exit()}
 		}
+	}
+}
+
+// shownTails returns up to 16 trailing runes of text's last non-empty line in
+// both the NFC, invisible-free form Claude Code 2.1.340 renders and raw sent
+// form (for verbatim test stand-ins).
+func shownTails(text string) []string {
+	tailOf := func(v string) string {
+		v = strings.TrimSpace(v)
+		if i := strings.LastIndexByte(v, '\n'); i >= 0 {
+			v = strings.TrimSpace(v[i+1:])
+		}
+		if r := []rune(v); len(r) > 16 {
+			v = string(r[len(r)-16:])
+		}
+		return v
+	}
+	raw := tailOf(text)
+	trimmed := strings.TrimRightFunc(text, func(r rune) bool { return unicode.IsSpace(r) || invisible(r) })
+	if i := strings.LastIndexByte(trimmed, '\n'); i >= 0 {
+		trimmed = trimmed[i+1:]
+	}
+	rendered := tailOf(strings.Map(noFormat, asNFC(trimmed)))
+	switch {
+	case rendered == "" && raw == "":
+		return nil
+	case rendered == "" || rendered == raw:
+		return []string{raw}
+	case raw == "":
+		return []string{rendered}
+	default:
+		return []string{rendered, raw}
 	}
 }
 
@@ -1818,16 +1852,31 @@ func (s *shim) textTaken(tail string, after int) (int, bool) {
 			return n, true
 		}
 	}
-	words := strings.Join(strings.Fields(tail), " ")
-	if words != "" && strings.Contains(strings.Join(strings.Fields(p), " "), words) {
-		return after, true
+	candidates := [2]string{strings.Join(strings.Fields(tail), " ")}
+	nCand := 0
+	if candidates[0] != "" {
+		nCand = 1
+		if nfc := strings.Join(strings.Fields(strings.Map(noFormat, asNFC(candidates[0]))), " "); nfc != "" && nfc != candidates[0] {
+			candidates[1] = nfc
+			nCand = 2
+		}
+	}
+	if nCand > 0 {
+		plainWords := strings.Join(strings.Fields(p), " ")
+		for _, w := range candidates[:nCand] {
+			if strings.Contains(plainWords, w) {
+				return after, true
+			}
+		}
 	}
 	on := s.prompt()
 	if n := lastMark(textLast, on); n > after {
 		return n, true
 	}
-	if words != "" && strings.HasSuffix(on, words) {
-		return after, true
+	for _, w := range candidates[:nCand] {
+		if strings.HasSuffix(on, w) {
+			return after, true
+		}
 	}
 	return 0, false
 }

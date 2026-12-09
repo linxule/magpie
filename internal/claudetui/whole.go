@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/tuidrive"
+	"golang.org/x/text/unicode/norm"
 )
 
 // A message is checked whole once Claude Code has it: the words its
@@ -35,9 +36,9 @@ const wholeWait = 2 * time.Second
 // words reads a message's words one space apart, as Claude Code keeps what
 // is pasted whatever it trims, wraps, numbers or takes out: a run of white
 // space, an image mark or a tag of the wrapper Claude Code put round a
-// paste (wrappers, a transcript's) is a space, none at the ends, and a
-// format character (a zero-width space) is nothing. It reads in place, so
-// two messages are compared without a copy of either.
+// paste (wrappers, a transcript's) is a space, none at the ends, and an
+// invisible or non-whitespace control character is nothing. It reads in
+// place, so two messages are compared without a copy of either.
 type words struct {
 	s        string
 	i        int
@@ -68,9 +69,9 @@ func (w *words) next() rune {
 			r, size = utf8.DecodeRuneInString(w.s[w.i:])
 		}
 		switch {
-		case 0x3000 < r && r < 0xfeff:
-			// CJK and the rest between: no white space, no format
-			// character (unicode.IsSpace, unicode.Cf)
+		case 0x20 < c && c < 0x7f, 0x3000 < r && r < 0xfe00 && r != 0x3164:
+			// printable ASCII, or CJK and the rest between: no white space,
+			// no control or invisible character (unicode.IsSpace, invisible)
 			if w.space {
 				w.space = false
 				return ' '
@@ -79,7 +80,7 @@ func (w *words) next() rune {
 			w.i += size
 			w.space = w.began
 			continue
-		case c >= utf8.RuneSelf && unicode.Is(unicode.Cf, r):
+		case invisible(r):
 			w.i += size
 			continue
 		case w.space:
@@ -91,6 +92,25 @@ func (w *words) next() rune {
 		return r
 	}
 	return -1
+}
+
+// invisible is whether r is a non-whitespace control or invisible character
+// Claude Code 2.1.340's prompt sanitizer may remove: non-whitespace Cc
+// controls, Unicode format (Cf), default-ignorable code points
+// (Other_Default_Ignorable_Code_Point, Variation_Selector), U+1107F (Brahmi
+// number joiner) and U+16FE4 (Khitan small script filler). Visible characters
+// Claude Code keeps, such as U+2800 (Braille blank) and U+FFFD, are false.
+func invisible(r rune) bool {
+	if r < utf8.RuneSelf {
+		return r >= 0 && (r < 0x20 && !asciiSpace[r] || r == 0x7f)
+	}
+	if r <= 0x9f {
+		return r != 0x85 // C1 controls; U+0085 (NEL) is white space
+	}
+	return unicode.Is(unicode.Cf, r) ||
+		unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
+		unicode.Is(unicode.Variation_Selector, r) ||
+		r == 0x1107f || r == 0x16fe4
 }
 
 // asciiSpace is unicode.IsSpace's white space below 0x80.
@@ -185,11 +205,16 @@ const pasteAngles = "<˂ᐸᚲ‹≮≺⊀⋖〈❬❮❰⟨⦑⦓⧼⩹⪦〈�
 const closeAngles = ">˃ᐳ›≯≻⊁⋗〉❭❯❱⟩⧽〉﹀﹥＞𝈷"
 
 var pasteName = sync.OnceValue(func() *regexp.Regexp {
+	var ignorable strings.Builder
+	ignorable.WriteString(`\p{Cf}\p{Mn}\x00-\x08\x0e-\x1f\x7f-\x{84}\x{86}-\x{9f}`)
+	writeRanges(&ignorable, unicode.Other_Default_Ignorable_Code_Point)
+	between := "[" + ignorable.String() + "]*"
+
 	var pattern strings.Builder
 	pattern.WriteString("^[^a-zA-Z0-9_" + pasteAngles + closeAngles + "-]*")
 	for i, c := range "pasted_content" {
 		if i > 0 {
-			pattern.WriteString(`[\p{Cf}\p{Mn}]*`)
+			pattern.WriteString(between)
 		}
 		if c == '_' {
 			pattern.WriteString(`[\p{Pc}\p{Pd}−]`)
@@ -197,9 +222,55 @@ var pasteName = sync.OnceValue(func() *regexp.Regexp {
 			fmt.Fprintf(&pattern, "(?i:[%c%c])", c, c+0xfee0)
 		}
 	}
-	pattern.WriteString(`(?:[^a-zA-Z0-9_-]|$)`)
+	pattern.WriteString(`\p{Mn}*(?:[^a-zA-Z0-9_\p{Mn}-]|$)`)
 	return regexp.MustCompile(pattern.String())
 })
+
+// hasPasteName reports whether s opens with a pasted_content tag name that
+// Claude Code 2.1.340 neutralizes, checking s in place first and retrying a
+// bounded prefix in NFD when precomposed accented letters (such as
+// "<pásted_content>" after NFC intake) are present.
+func hasPasteName(s string) bool {
+	if pasteName().MatchString(s) {
+		return true
+	}
+	end, visible := 0, 0
+	for end < len(s) && visible < 64 {
+		r, size := utf8.DecodeRuneInString(s[end:])
+		end += size
+		if r == '>' || r == '\n' {
+			break
+		}
+		if !invisible(r) {
+			visible++
+		}
+	}
+	sub := s[:end]
+	if norm.NFD.IsNormalString(sub) {
+		return false
+	}
+	return pasteName().MatchString(norm.NFD.String(sub))
+}
+
+// writeRanges appends rt's code points to b as Go regexp character-class
+// elements.
+func writeRanges(b *strings.Builder, rt *unicode.RangeTable) {
+	write := func(lo, hi, stride uint32) {
+		if stride == 1 && lo < hi {
+			fmt.Fprintf(b, `\x{%x}-\x{%x}`, lo, hi)
+			return
+		}
+		for r := lo; r <= hi; r += stride {
+			fmt.Fprintf(b, `\x{%x}`, r)
+		}
+	}
+	for _, r := range rt.R16 {
+		write(uint32(r.Lo), uint32(r.Hi), uint32(r.Stride))
+	}
+	for _, r := range rt.R32 {
+		write(r.Lo, r.Hi, r.Stride)
+	}
+}
 
 // sameWordsBut is whether a, the words sent, and b, a row's, have the same
 // words, with any of taken, each once, left out of a where b doesn't hold
@@ -221,7 +292,7 @@ func sameWordsBut(a, b string, taken []string, wrappers []pasteSpan) (bool, int)
 		}
 		r, t := x.next(), y.next()
 		if t == '<' && strings.HasPrefix(y.s[y.i:], `\`) && strings.ContainsRune(pasteAngles, r) &&
-			!strings.HasPrefix(x.s[x.i:], `\`) && pasteName().MatchString(x.s[x.i:]) {
+			!strings.HasPrefix(x.s[x.i:], `\`) && hasPasteName(x.s[x.i:]) {
 			y.i++
 			continue
 		}
@@ -316,25 +387,49 @@ type heardRow struct {
 
 // wholeIn is nil when one of the messages the transcript recorded since one
 // was sent (said) has the words pasted (sent) and its images, or when it
-// recorded none it could read. Claude Code takes a pasted image file's
-// path as the image, by rules of its own, and says which it took (taken):
-// those are left out of the words, and their images out of the count.
+// recorded none it could read. Claude Code 2.1.340 normalizes pasted and typed
+// input to Unicode NFC before its submit sanitizer removes invisible
+// characters, so raw bytes are tried first (zero NFC work on the common
+// already-NFC path) and lazily retried in NFC when a row differs.
+// Claude Code takes a pasted image file's path as the image, by rules of its
+// own, and says which it took (taken): those are left out of the words, and
+// their images out of the count.
 func wholeIn(sent string, images int, said []heardRow, taken []string) error {
 	if len(said) == 0 {
 		return nil
 	}
+	var (
+		nfcReady   bool
+		nfcDiffers bool
+		nfcSent    string
+		nfcTaken   []string
+	)
+	ensureNFC := func() bool {
+		if !nfcReady {
+			var takenChanged bool
+			nfcSent = asNFC(sent)
+			nfcTaken, takenChanged = takenAsNFC(taken)
+			nfcDiffers = nfcSent != sent || takenChanged
+			nfcReady = true
+		}
+		return nfcDiffers
+	}
+
 	got, gotImages, whole, unexplained := 0, images, false, false
 	for _, h := range said {
-		if extra := h.images - images; extra > 0 && pathsIn(sent, taken) < extra {
-			unexplained = true
-			continue
-		}
-		same, n := sameWordsBut(sent, h.words, taken, nil)
-		var wrappers []pasteSpan
-		if !same && strings.Contains(h.words, `<pasted_content id="`) {
-			if wrappers = pasteWrappers(h.words); len(wrappers) > 0 {
-				same, n = sameWordsBut(sent, h.words, taken, wrappers)
+		if extra := h.images - images; extra > 0 {
+			in := pathsIn(sent, taken)
+			if in < extra && ensureNFC() {
+				in = max(in, pathsIn(nfcSent, nfcTaken))
 			}
+			if in < extra {
+				unexplained = true
+				continue
+			}
+		}
+		same, n, wrappers, wrappersReady := rowSameWords(sent, h.words, taken, nil, false)
+		if !same && ensureNFC() {
+			same, n, wrappers, _ = rowSameWords(nfcSent, h.words, nfcTaken, wrappers, wrappersReady)
 		}
 		if !same {
 			got = max(got, letters(h.words, wrappers))
@@ -348,11 +443,61 @@ func wholeIn(sent string, images int, said []heardRow, taken []string) error {
 	if unexplained {
 		return errUnexplained
 	}
-	cut := &messageCut{got: got, sent: letters(sent, nil), gotImages: gotImages, sentImages: images}
+	ensureNFC()
+	cut := &messageCut{got: got, sent: letters(nfcSent, nil), gotImages: gotImages, sentImages: images}
 	if whole {
 		cut.got = cut.sent
 	}
 	return cut
+}
+
+// rowSameWords checks whether row holds want's words, computing row's paste
+// wrappers at most once across raw and NFC comparisons.
+func rowSameWords(want, row string, paths []string, wrappers []pasteSpan, wrappersReady bool) (bool, int, []pasteSpan, bool) {
+	same, n := sameWordsBut(want, row, paths, nil)
+	if !same && strings.Contains(row, `<pasted_content id="`) {
+		if !wrappersReady {
+			wrappers, wrappersReady = pasteWrappers(row), true
+		}
+		if len(wrappers) > 0 {
+			same, n = sameWordsBut(want, row, paths, wrappers)
+		}
+	}
+	return same, n, wrappers, wrappersReady
+}
+
+// asNFC returns s in Unicode NFC without copying when s is already NFC.
+func asNFC(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			// Every ASCII byte has CCC=0, so s[i-1] is the earliest starter
+			// that can canonically combine with the non-ASCII rune at s[i:].
+			start := max(0, i-1)
+			if norm.NFC.IsNormalString(s[start:]) {
+				return s
+			}
+			return s[:start] + norm.NFC.String(s[start:])
+		}
+	}
+	return s
+}
+
+// takenAsNFC returns taken with any non-NFC image paths normalized to NFC,
+// cloning the slice only when at least one path changes.
+func takenAsNFC(taken []string) ([]string, bool) {
+	var out []string
+	for i, p := range taken {
+		if n := asNFC(p); n != p {
+			if out == nil {
+				out = slices.Clone(taken)
+			}
+			out[i] = n
+		}
+	}
+	if out == nil {
+		return taken, false
+	}
+	return out, true
 }
 
 // errUnexplained is a row with more images than were pasted, for which

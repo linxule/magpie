@@ -372,14 +372,15 @@ talks to it as it talks to `-p`: stream-json in and out. The helper:
   `TestReadyQuestionReadAgainWaitsAgain` and
   `TestReadyLeavesAQuestionThatStaysToItsUser` hold it;
 - pastes each user message into the prompt (bracketed paste) and presses
-  Enter. A message opening with `/`, `!`, `#` or `&` is pasted after a
+  Enter. A message opening with `/`, `!`, `#` or `&` (past leading Unicode
+  white space or invisible characters) is pasted after a
   line break, so it is words, not a command (`pasteable`). Bidi marks are
   taken out first (`bidiMark`): Claude Code 2.1.332 holds a message it
   took them out of for review, and the run ended in a 502. It holds a
   message that opens with `/` or `!`, or is `exit` or `quit`, after
   taking out any invisible character, so such a message goes without its
-  format characters (`heldBare`, `noFormat`). C1 controls go too, and
-  U+2028 and U+2029 become line breaks;
+  invisible characters (`heldBare`, `noFormat`, `invisible`). C1 controls
+  go too, and U+2028 and U+2029 become line breaks;
 - types a message's words in parts (`parts`, `typeText`), each a
   bracketed paste Claude Code takes as typed: at most 780 UTF-16 units (a
   tab counts four), two line breaks and 1000 bytes with its marks. Claude
@@ -416,7 +417,9 @@ talks to it as it talks to `-p`: stream-json in and out. The helper:
   being taken in for every paste: an image pasted meanwhile cleared it,
   and Enter sent the message without the words, which came in the next
   prompt (#5548). So words are waited for too, until their last words
-  show or a `[Pasted text #N` with N past the paste before (`shown`):
+  show or a `[Pasted text #N` with N past the paste before (`shown`,
+  `shownTails`, matching both the NFC, invisible-free tail Claude Code
+  2.1.340 renders and raw sent text):
   images and pasted text are numbered together, and the prompt drawn
   again shows the earlier ones (`TestShimWaitsForWordsNamingImages`,
   `TestShimPastesImages`). Both are looked for in what was drawn since
@@ -803,9 +806,15 @@ Code whole (`whole.go`, from 3leg0ocat's patch). It took one as sent once
 a row of it reached the transcript, whatever the row held, so a cut
 message's tail was answered as the message. Now, while a message just sent
 waits for its row, the rows' words (a user row's text, a queued message's)
-are compared with the words pasted, white space, the `<pasted_content>`
+are compared with the words pasted (in place on raw bytes first, and lazily
+retried in Unicode NFC when a row differs, since Claude Code 2.1.340
+normalizes paste and typed input to NFC before stripping invisible
+characters), white space, the `<pasted_content>`
 wrapper Claude Code puts round a paste of its own, `[Image #N]` marks and
-format characters aside, in place with no copy; the paths of images Claude
+invisible or non-whitespace control characters (`invisible`, which Claude
+Code 2.1.340's prompt sanitizer may remove) aside, in place with no copy when
+already NFC;
+the paths of images Claude
 Code says it took (`[Image: source: <path>]` meta rows) are left out, and
 the images are counted. Only the wrapper is left out (`pasteWrappers`): an
 opening tag that ends a line paired by its id with a closing tag that
@@ -816,8 +825,8 @@ message. Claude Code 2.1.334 escapes such a tag, typed or pasted, by
 writing `<\` in place of its opening angle (`<pasted_content>` becomes
 `<\pasted_content>`, a fullwidth `＜` becomes `<\` too); that backslash is
 taken as the angle where the words go on as a paste tag's name, and
-nowhere else (`pasteName`, #8631 by recih; the fixtures are what 2.1.334's
-own neutralizer makes of them). A cut message's error counts its
+nowhere else (`pasteName`, `hasPasteName`, #8631 by recih; precomposed accented
+letters from NFC intake are checked in NFD against a bounded prefix). A cut message's error counts its
 characters without the wrapper (`letters`). What Claude Code answers
 meanwhile is held (`hold`) for up to `wholeWait`. A message that isn't
 whole ends the turn as `Unpastable` before any of its reply, so the bridge

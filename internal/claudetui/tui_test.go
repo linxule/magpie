@@ -846,9 +846,9 @@ func TestShimPastesBidiMarks(t *testing.T) {
 	}
 }
 
-// Claude Code 2.1.332 holds a message that opens with / or !, or is a
+// Claude Code 2.1.332+ holds a message that opens with / or !, or is a
 // word that leaves, once it took any invisible character out of it on
-// Enter: such a message is pasted without format characters, every
+// Enter: such a message is pasted without invisible characters, every
 // piece of it. Other messages keep them (Claude Code sends those).
 func TestHeldBareMessages(t *testing.T) {
 	for _, c := range []struct {
@@ -857,10 +857,16 @@ func TestHeldBareMessages(t *testing.T) {
 	}{
 		{"/help", true},
 		{"\u200b/help", true},
+		{"\u3164/help", true},
+		{"\ufe0f/help", true},
+		{"\u034fexit", true},
+		{"\U0001107f/help", true},
+		{"\U00016fe4/help", true},
 		{"  !ls", true},
 		{"\ufeffexit", true},
 		{":wq!\u2060", true},
 		{"\u200f\u2066/compact\u2069", true},
+		{"\u2800/help", false},
 		{"a /help", false},
 		{"# note", false},
 		{"exit now", false},
@@ -871,26 +877,39 @@ func TestHeldBareMessages(t *testing.T) {
 			t.Errorf("heldBare(%q) = %v, want %v", c.in, got, c.held)
 		}
 	}
-	if got := strings.Map(noFormat, "\u200b/he\u2060lp \U000E0041x\ufeff 👩\u200d💻"); got != "/help x 👩💻" {
+	if got := strings.Map(noFormat, "\u200b/he\u2060lp \U000E0041x\ufeff 👩\u200d💻 \u3164\u034f\ufe0f\U0001107f\U00016fe4\u2800"); got != "/help x 👩💻 \u2800" {
 		t.Errorf("noFormat left %q", got)
 	}
 }
 
-// A command-like message's zero-width and joiner characters are taken out
-// before the paste, so Claude Code removes nothing and sends it.
+// A command-like message's invisible characters are taken out before the
+// paste, so Claude Code removes nothing and sends it. An invisible-only
+// message is sent as ".", since Claude Code drops it as empty.
 func TestShimPastesHeldMessageBare(t *testing.T) {
-	out := runShim(t, nil, append([]string{fakePath(t)}, pArgs...), []string{"\u200b/he\u2060lp\ufeff me"}, 3)
-	if out[1]["type"] != "assistant" {
-		t.Fatalf("the turn ended %v, want an assistant reply", out)
+	out := runShim(t, nil, append([]string{fakePath(t)}, pArgs...), []string{"\u200b/he\u2060lp\ufeff me", "\u3164/help\ufe0f two", "\u3164"}, 7)
+	for _, idx := range []int{1, 3, 5} {
+		if out[idx]["type"] != "assistant" {
+			t.Fatalf("turn at %d ended %v, want an assistant reply", idx, out)
+		}
 	}
-	message, _ := out[1]["message"].(map[string]any)
-	content, _ := message["content"].([]any)
-	if len(content) != 1 {
-		t.Fatalf("assistant content is %v, want one text block", message["content"])
+	textOf := func(i int) string {
+		message, _ := out[i]["message"].(map[string]any)
+		content, _ := message["content"].([]any)
+		if len(content) != 1 {
+			t.Fatalf("turn %d assistant content is %v, want one text block", i, message["content"])
+		}
+		block, _ := content[0].(map[string]any)
+		text, _ := block["text"].(string)
+		return text
 	}
-	block, _ := content[0].(map[string]any)
-	if text, _ := block["text"].(string); strings.ContainsAny(text, "\u200b\u2060\ufeff") || !strings.Contains(text, "/help me") {
-		t.Fatalf("Claude Code received %q, want /help me without format characters", text)
+	if text := textOf(1); strings.ContainsAny(text, "\u200b\u2060\ufeff") || !strings.Contains(text, "/help me") {
+		t.Fatalf("Claude Code received %q, want /help me without invisible characters", text)
+	}
+	if text := textOf(3); strings.ContainsAny(text, "\u3164\ufe0f") || !strings.Contains(text, "/help two") {
+		t.Fatalf("Claude Code received %q, want /help two without invisible characters", text)
+	}
+	if text := textOf(5); text != "echo: ." {
+		t.Fatalf("invisible-only message sent %q, want %q", text, "echo: .")
 	}
 }
 
@@ -1679,6 +1698,9 @@ func TestPasteable(t *testing.T) {
 		{"\u061c!run", false, "\n!run"},
 		{"\u202a# note\u202c", false, "\n# note"},
 		{"\u2067&task\u2069", false, "\n&task"},
+		{"\u00a0/help", false, "\n/help"},
+		{"\u3164# note", false, "\n# note"},
+		{"\u3164&task", true, userMark + "&task"},
 		{"a\u200bb 👩\u200d💻", false, "a\u200bb 👩\u200d💻"},
 		{"a\u0085b\u009bc", false, "abc"},
 		{"a\u2028b\u2029c", false, "a\nb\nc"},
@@ -2165,5 +2187,36 @@ func TestShimShowsItsScreenWhileStarting(t *testing.T) {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Claude Code 2.1.340 renders typed and pasted text in NFC without invisible
+// characters, so shown and textTaken match NFD and invisible-padded tails at
+// once instead of waiting out typedWait, and charEnd keeps spacing combining
+// marks (Mc) and conjoining Hangul V/T Jamo with their starter across parts.
+func TestShownAndCharEndNFC(t *testing.T) {
+	screen := []byte("────────────────────────\r\n❯ prefix words tell me about Caf\u00e9\r\n────────────────────────\r\n")
+	s := drawn(screen, 0)
+	if _, ok := s.textTaken("me about Cafe\u0301\u3164", 0); !ok {
+		t.Fatal("textTaken missed NFD + invisible tail against NFC screen")
+	}
+	start := time.Now()
+	if _, err := s.shown("first line\nprefix words tell me about Cafe\u0301\u3164\n", 0, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d >= time.Second {
+		t.Fatalf("shown waited %v on NFD + invisible tail, want immediate match", d)
+	}
+
+	// Hangul Choseong + Jungseong (U+1100 U+1161) and Bengali spacing mark
+	// (U+0995 U+09BE): charEnd steps back before the starter rather than
+	// splitting an NFC-composable cluster across parts.
+	hangul := "abc\u1100\u1161def"
+	if got, want := charEnd(hangul, 0, 3+len("\u1100")), 3; got != want {
+		t.Fatalf("charEnd split Hangul L/V Jamo at %d, want %d", got, want)
+	}
+	bengali := "abc\u0995\u09bedef"
+	if got, want := charEnd(bengali, 0, 3+len("\u0995")), 3; got != want {
+		t.Fatalf("charEnd split spacing combining mark Mc at %d, want %d", got, want)
 	}
 }
