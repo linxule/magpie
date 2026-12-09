@@ -4645,6 +4645,11 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
 		"CLAUDECODE": true, "CLAUDE_CODE_ENTRYPOINT": true, "CLAUDE_CODE_SSE_PORT": true,
 		"CLAUDE_CODE_OAUTH_TOKEN": true, "CLAUDE_CODE_PROMPT_CACHE_TTL": true, "FORCE_PROMPT_CACHING_5M": true,
 		"CLAUDE_CODE_EXTRA_BODY": true, "ANTHROPIC_BETAS": true, "CLAUDE_CODE_DISABLE_ARTIFACT": true,
+		// a bridge run talks only to magpie's own --strict-mcp-config helper
+		// (client tools, advisor, web_search, web_fetch); a shell-level
+		// MCP_TOOL_TIMEOUT set for the user's own MCP servers would cut off
+		// bridge calls before magpie's own timeouts
+		"MCP_TOOL_TIMEOUT": true,
 	}
 	// magpie's routing names, never Anthropic's (claudeModelEnv)
 	for _, k := range claudeModelEnv {
@@ -7368,6 +7373,21 @@ func callIDs(parts []Part) string {
 	return strings.Join(ids, ", ")
 }
 
+// bridgeAdvisorTimeout is how long an advisor model's provider has to
+// answer a bridge run's advisor call from when each try goes out, and
+// bridgeAdvisorWaitMost how long the whole consultation may take, waits
+// for a slot, a rest or an interactive Claude Code start included
+// (sideDeadline). Claude Code's MCP client has no 60s default cutoff
+// (claudeToolWaitVars, cleanClaudeEnvTTL), and reasoning or interactive
+// advisor models routinely take past a minute.
+var bridgeAdvisorTimeout, bridgeAdvisorWaitMost = 5 * time.Minute, 10 * time.Minute
+
+// bridgeSearchTimeout bounds a bridge run's magpie web_search call:
+// modelSearch sets its own sideDeadline (searchTimeout per try,
+// searchWaitMost total), so this matches searchWaitMost instead of
+// cutting slower searchers off at 55s.
+var bridgeSearchTimeout = searchWaitMost
+
 func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	b.mu.Lock()
@@ -7416,10 +7436,10 @@ func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 		q, n, who, in := run.adviceReq, run.advised, run.asker, run.askerSession
 		said := []Part{{Kind: Text, Text: strings.Join(run.adviceSaid, "")}}
 		run.mu.Unlock()
-		// within the minute its MCP client waits for a call; asked as the
-		// client's request, held to its key, not as this call from the
-		// run's own Claude Code, which carries none
-		ctx, cancel := context.WithTimeout(context.WithValue(access.WithIdentity(r.Context(), who), adviseForKey{}, in), 55*time.Second)
+		// asked as the client's request, held to its key, not as this call
+		// from the run's own Claude Code, which carries none
+		base := context.WithValue(access.WithIdentity(r.Context(), who), adviseForKey{}, in)
+		ctx, cancel := sideDeadline(base, "advisor", bridgeAdvisorTimeout, bridgeAdvisorWaitMost)
 		defer cancel()
 		res, ev := advice(ctx, q, said, Part{Kind: ToolCall, ID: call.ToolCallID, Name: advisorTool}, n)
 		run.emit(ev)
@@ -7431,9 +7451,9 @@ func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 			Query string `json:"query"`
 		}
 		_ = json.Unmarshal(call.Arguments, &a)
-		// within the minute its MCP client waits for a call; asked as the
-		// client's request, its key's limits holding the searcher's spend
-		ctx, cancel := context.WithTimeout(access.WithIdentity(r.Context(), asker), 55*time.Second)
+		// asked as the client's request, its key's limits holding the
+		// searcher's spend; modelSearch sets its own sideDeadline too
+		ctx, cancel := sideDeadline(access.WithIdentity(r.Context(), asker), "search", searchTimeout, bridgeSearchTimeout)
 		defer cancel()
 		found, hits, err := search(ctx, a.Query)
 		if err != nil {
@@ -7451,8 +7471,7 @@ func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 		}
 		var a fetchArgs
 		_ = json.Unmarshal(call.Arguments, &a)
-		// within the minute Claude Code's MCP client waits for a call
-		// (readPage uses at most 20s for PageReader + 30s for fetchPage = 50s)
+		// readPage uses at most 20s for PageReader + 30s for fetchPage = 50s
 		ctx, cancel := context.WithTimeout(access.WithIdentity(r.Context(), asker), 55*time.Second)
 		defer cancel()
 		got, err := fetch(ctx, asker, fetchFor, a)
