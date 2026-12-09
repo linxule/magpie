@@ -197,11 +197,26 @@ func TestSendAgyNoAnswer(t *testing.T) {
 }
 
 // withEnv puts a variable in place of one of the same name: on Windows
-// in any case.
+// in any case, and merges loopback hosts into NO_PROXY when the added
+// variables point at a loopback gateway.
 func TestWithEnv(t *testing.T) {
 	got := withEnv([]string{"PATH=/bin", "GEMINI_API_KEY=old", "HOME=/h"}, []string{"GEMINI_API_KEY=k"})
 	if !slices.Equal(got, []string{"PATH=/bin", "HOME=/h", "GEMINI_API_KEY=k"}) {
 		t.Errorf("withEnv = %q", got)
+	}
+	loop := withEnv(
+		[]string{"PATH=/bin", "HTTP_PROXY=http://127.0.0.1:7890", "NO_PROXY=corp.internal"},
+		[]string{"GEMINI_API_KEY=k", "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:3425"},
+	)
+	if !slices.Contains(loop, "NO_PROXY=corp.internal,127.0.0.1,localhost,::1,[::1]") {
+		t.Errorf("withEnv loopback = %q", loop)
+	}
+	remote := withEnv(
+		[]string{"PATH=/bin", "HTTP_PROXY=http://127.0.0.1:7890", "NO_PROXY=corp.internal"},
+		[]string{"GEMINI_API_KEY=k", "GOOGLE_GEMINI_BASE_URL=http://172.23.80.1:3425"},
+	)
+	if !slices.Contains(remote, "NO_PROXY=corp.internal") {
+		t.Errorf("withEnv non-loopback = %q", remote)
 	}
 }
 

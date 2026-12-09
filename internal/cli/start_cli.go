@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 )
 
@@ -107,6 +108,7 @@ func startRun(s agent.Starting, args []string) error {
 			return slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(k, n) })
 		})
 		env = append(env, s.Env...)
+		env = netproxy.WithLoopbackNoProxyFromEnv(env, s.Env)
 		if s.Flag != "" && !slices.ContainsFunc(args, s.Given) {
 			args = append([]string{s.Flag, s.Model}, args...)
 		}

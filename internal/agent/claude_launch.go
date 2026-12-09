@@ -7,6 +7,7 @@ import (
 	"github.com/yetone/magpie/internal/agentenv"
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -91,7 +92,80 @@ func ClaudeLaunch(home string) (string, error) {
 			return "", err
 		}
 	}
+	if err := syncClaudeLaunchNoProxy(home, path); err != nil {
+		return "", err
+	}
 	return path, nil
+}
+
+// claudeUserEnv reads env.<k> from the user's own Claude Code files in Claude
+// Code's precedence (settings.json over .claude.json), leaving managed
+// settings aside.
+func claudeUserEnv(home, k string) (string, bool) {
+	at := here(home)
+	user := claudeUserSettings(home)
+	for _, f := range []string{user, claudeGlobal(at, filepath.Dir(user))} {
+		if v, has := edit.GetJSON(f, "env."+k); has {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// syncClaudeLaunchNoProxy keeps the launch file's env.NO_PROXY / env.no_proxy
+// aligned with the user's own Claude settings when the launch file points at
+// a loopback gateway. Claude Code overlays ~/.claude/settings.json (and
+// ~/.claude.json) over the process environment, so a NO_PROXY or no_proxy set
+// there would overwrite what claudeRun puts in cmd.Env unless the launch file
+// merges loopback into those keys. Keys absent from the user's Claude files
+// stay out of the launch file so they never override the shell's NO_PROXY.
+func syncClaudeLaunchNoProxy(home, path string) error {
+	gw, _ := edit.GetJSON(path, "env.ANTHROPIC_BASE_URL")
+	upVal, upHas := claudeUserEnv(home, "NO_PROXY")
+	loVal, loHas := claudeUserEnv(home, "no_proxy")
+	upSet := upHas && strings.TrimSpace(upVal) != ""
+	loSet := loHas && strings.TrimSpace(loVal) != ""
+	want := map[string]string{}
+	for _, c := range []struct {
+		key       string
+		val       string
+		has       bool
+		otherLive bool
+	}{
+		{"NO_PROXY", upVal, upHas, loSet},
+		{"no_proxy", loVal, loHas, upSet},
+	} {
+		// Leave an empty key alone beside a non-empty opposite-case sibling so
+		// it does not shadow that sibling in Bun or Go.
+		if !c.has || strings.TrimSpace(c.val) == "" && c.otherLive {
+			continue
+		}
+		if merged := netproxy.MergeLoopbackNoProxy(c.val, gw); merged != c.val {
+			want[c.key] = merged
+		}
+	}
+	var set []edit.KV
+	var del []string
+	for _, k := range []string{"NO_PROXY", "no_proxy"} {
+		if v, ok := want[k]; ok {
+			if cur, has := edit.GetJSON(path, "env."+k); !has || cur != v {
+				set = append(set, edit.KV{Path: "env." + k, Value: v})
+			}
+		} else if _, has := edit.GetJSON(path, "env."+k); has {
+			del = append(del, "env."+k)
+		}
+	}
+	if len(set) > 0 {
+		if err := edit.SetJSON(path, set...); err != nil {
+			return err
+		}
+	}
+	if len(del) > 0 {
+		if err := edit.DelJSON(path, del...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // claudeLaunchStale says the launch file names another address or key

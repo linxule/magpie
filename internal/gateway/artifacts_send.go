@@ -20,6 +20,7 @@ import (
 
 	"github.com/yetone/magpie/internal/artifact"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/sessions"
 )
@@ -92,7 +93,7 @@ func withEnv(base, env []string) []string {
 			out = append(out, kv)
 		}
 	}
-	return append(out, env...)
+	return netproxy.WithLoopbackNoProxyFromEnv(append(out, env...), env)
 }
 
 // envName is a variable's name as the system tells names apart: Windows

@@ -202,3 +202,109 @@ func TestClaudeLaunchAfterTakesBackAMagpiePick(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A user's ~/.claude/settings.json (or ~/.claude.json) env overlays the
+// process environment in Claude Code, so a NO_PROXY or no_proxy set there
+// would wipe out the loopback bypass claudeRun puts in cmd.Env unless the
+// launch file mirrors that key with loopback merged. Keys the user did not
+// set stay out of the launch file so the shell's NO_PROXY is never overridden,
+// wildcard "*" stays untouched, and non-loopback gateways leave NO_PROXY alone.
+func TestClaudeLaunchNoProxyMirrorsUserSettingsOnly(t *testing.T) {
+	home, userPath, launch := claudeLaunchHome(t, `{"model": "opus"}`)
+	globalPath := filepath.Join(home, ".claude.json")
+	const wantLoop = "127.0.0.1,localhost,::1,[::1]"
+
+	// Without user settings NO_PROXY/no_proxy, the launch file writes neither.
+	if _, err := ClaudeLaunch(home); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"NO_PROXY", "no_proxy"} {
+		if v, has := edit.GetJSON(launch, "env."+k); has {
+			t.Fatalf("launch file unexpectedly set env.%s = %q without user settings", k, v)
+		}
+	}
+
+	// User settings.json sets env.NO_PROXY: launch file merges loopback, leaves user file untouched.
+	userWithUpper := `{"model": "opus", "env": {"NO_PROXY": "corp.internal"}}`
+	if err := os.WriteFile(userPath, []byte(userWithUpper), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaudeLaunch(home); err != nil {
+		t.Fatal(err)
+	}
+	if v, has := edit.GetJSON(launch, "env.NO_PROXY"); !has || v != "corp.internal,"+wantLoop {
+		t.Fatalf("launch env.NO_PROXY = %q (has %v), want %q", v, has, "corp.internal,"+wantLoop)
+	}
+	if v, has := edit.GetJSON(launch, "env.no_proxy"); has {
+		t.Fatalf("launch unexpectedly set env.no_proxy = %q", v)
+	}
+	if got := readFile(userPath); got != userWithUpper {
+		t.Fatalf("user settings.json was modified:\n%s", got)
+	}
+
+	// User settings.json sets lowercase env.no_proxy: launch file merges loopback there and drops stale NO_PROXY.
+	if err := os.WriteFile(userPath, []byte(`{"model": "opus", "env": {"no_proxy": "corp.internal"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaudeLaunch(home); err != nil {
+		t.Fatal(err)
+	}
+	if v, has := edit.GetJSON(launch, "env.no_proxy"); !has || v != "corp.internal,"+wantLoop {
+		t.Fatalf("launch env.no_proxy = %q (has %v), want %q", v, has, "corp.internal,"+wantLoop)
+	}
+	if v, has := edit.GetJSON(launch, "env.NO_PROXY"); has {
+		t.Fatalf("stale launch env.NO_PROXY = %q was not removed", v)
+	}
+
+	// Empty env.NO_PROXY in user settings would blank out process NO_PROXY: launch file fills loopback.
+	if err := os.WriteFile(userPath, []byte(`{"model": "opus", "env": {"NO_PROXY": ""}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaudeLaunch(home); err != nil {
+		t.Fatal(err)
+	}
+	if v, has := edit.GetJSON(launch, "env.NO_PROXY"); !has || v != wantLoop {
+		t.Fatalf("launch env.NO_PROXY for empty user setting = %q (has %v), want %q", v, has, wantLoop)
+	}
+
+	// Wildcard "*" in user settings is left alone (nothing written to launch file).
+	if err := os.WriteFile(userPath, []byte(`{"model": "opus", "env": {"NO_PROXY": "*"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaudeLaunch(home); err != nil {
+		t.Fatal(err)
+	}
+	if v, has := edit.GetJSON(launch, "env.NO_PROXY"); has {
+		t.Fatalf("launch file overrode wildcard user env.NO_PROXY with %q", v)
+	}
+
+	// Fallback to ~/.claude.json env.NO_PROXY when settings.json has none.
+	if err := os.WriteFile(userPath, []byte(`{"model": "opus"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(globalPath, []byte(`{"env": {"NO_PROXY": "global.internal"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaudeLaunch(home); err != nil {
+		t.Fatal(err)
+	}
+	if v, has := edit.GetJSON(launch, "env.NO_PROXY"); !has || v != "global.internal,"+wantLoop {
+		t.Fatalf("launch env.NO_PROXY from .claude.json = %q (has %v)", v, has)
+	}
+
+	// Non-loopback gateway address: leaves user NO_PROXY alone and removes stale launch override.
+	t.Setenv("MAGPIE_ADDR", "172.23.80.1:3425")
+	if err := access.ConfigureLAN(true, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { access.ConfigureLAN(false, false) })
+	if err := os.WriteFile(userPath, []byte(userWithUpper), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaudeLaunch(home); err != nil {
+		t.Fatal(err)
+	}
+	if v, has := edit.GetJSON(launch, "env.NO_PROXY"); has {
+		t.Fatalf("non-loopback gateway kept launch env.NO_PROXY = %q", v)
+	}
+}

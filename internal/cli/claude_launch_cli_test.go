@@ -105,3 +105,140 @@ func TestClaudeRun(t *testing.T) {
 		t.Fatal("no error without Claude Code")
 	}
 }
+
+// claude-magpie (`magpie claude run`) merges loopback hosts into the child's
+// NO_PROXY / no_proxy when the gateway is on loopback, preserving existing
+// user entries and wildcard "*", handling user settings.json env.NO_PROXY,
+// and leaving non-loopback gateway addresses untouched.
+func TestClaudeRunLoopbackNoProxy(t *testing.T) {
+	home := helpHome(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Anthropic: "https://example.test", Key: "k",
+		Models: []string{"claude-opus-4-6", "claude-haiku-4-5"}}); err != nil {
+		t.Fatal(err)
+	}
+	user := filepath.Join(home, ".claude", "settings.json")
+	os.MkdirAll(filepath.Dir(user), 0o755)
+	os.WriteFile(user, []byte(`{"model": "opus"}`), 0o644)
+
+	var gotEnv []string
+	oldExec, oldFind, oldUp, oldStart, oldGo := claudeRunExec, claudeFind, claudeGatewayUp, startUp, claudeLetGo
+	t.Cleanup(func() {
+		claudeRunExec, claudeFind, claudeGatewayUp, startUp, claudeLetGo = oldExec, oldFind, oldUp, oldStart, oldGo
+	})
+	claudeLetGo = func() {}
+	claudeFind = func() string { return filepath.Join(home, "bin", "claude") }
+	claudeGatewayUp = func() bool { return true }
+	startUp = func() {}
+	claudeRunExec = func(_ string, _, env []string) error {
+		gotEnv = env
+		return nil
+	}
+	envVals := func(k string) []string {
+		var out []string
+		for _, kv := range gotEnv {
+			if key, val, ok := strings.Cut(kv, "="); ok && key == k {
+				out = append(out, val)
+			}
+		}
+		return out
+	}
+	const wantLoop = "127.0.0.1,localhost,::1,[::1]"
+
+	// 1. Empty NO_PROXY with HTTP_PROXY set.
+	t.Run("empty NO_PROXY", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("no_proxy", "")
+		if _, err := runOut(t, "claude", "run", "-p", "hi"); err != nil {
+			t.Fatal(err)
+		}
+		if got := envVals("NO_PROXY"); !slices.Equal(got, []string{wantLoop}) {
+			t.Fatalf("NO_PROXY = %v, want [%s]", got, wantLoop)
+		}
+	})
+
+	// 2. Existing user NO_PROXY="corp.internal".
+	t.Run("existing NO_PROXY", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+		t.Setenv("NO_PROXY", "corp.internal")
+		t.Setenv("no_proxy", "")
+		if _, err := runOut(t, "claude", "run"); err != nil {
+			t.Fatal(err)
+		}
+		if got := envVals("NO_PROXY"); !slices.Equal(got, []string{"corp.internal," + wantLoop}) {
+			t.Fatalf("NO_PROXY = %v, want [corp.internal,%s]", got, wantLoop)
+		}
+		if got := envVals("no_proxy"); len(got) != 0 {
+			t.Fatalf("unexpected no_proxy = %v beside NO_PROXY", got)
+		}
+	})
+
+	// 3. Wildcard NO_PROXY="*" left untouched.
+	t.Run("wildcard NO_PROXY", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+		t.Setenv("NO_PROXY", "*")
+		t.Setenv("no_proxy", "")
+		if _, err := runOut(t, "claude", "run"); err != nil {
+			t.Fatal(err)
+		}
+		if got := envVals("NO_PROXY"); !slices.Equal(got, []string{"*"}) {
+			t.Fatalf("NO_PROXY = %v, want [*]", got)
+		}
+	})
+
+	// 4. Lowercase no_proxy="corp.internal".
+	t.Run("lowercase no_proxy", func(t *testing.T) {
+		t.Setenv("http_proxy", "http://127.0.0.1:7890")
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("no_proxy", "corp.internal")
+		if _, err := runOut(t, "claude", "run"); err != nil {
+			t.Fatal(err)
+		}
+		got := envVals("no_proxy")
+		if len(got) == 0 {
+			// On Windows env keys are case-insensitive; NO_PROXY holds the merged value.
+			got = envVals("NO_PROXY")
+		}
+		if !slices.Equal(got, []string{"corp.internal," + wantLoop}) {
+			t.Fatalf("lowercase no_proxy merged = %v, want [corp.internal,%s]", got, wantLoop)
+		}
+	})
+
+	// 5. User settings.json env.NO_PROXY="settings.internal" merged in launch settings.json.
+	t.Run("user settings env.NO_PROXY", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("no_proxy", "")
+		os.WriteFile(user, []byte(`{"model": "opus", "env": {"NO_PROXY": "settings.internal"}}`), 0o644)
+		t.Cleanup(func() { os.WriteFile(user, []byte(`{"model": "opus"}`), 0o644) })
+		if _, err := runOut(t, "claude", "run"); err != nil {
+			t.Fatal(err)
+		}
+		launch := agent.ClaudeLaunchPath()
+		if v, _ := edit.GetJSON(launch, "env.NO_PROXY"); v != "settings.internal,"+wantLoop {
+			t.Fatalf("launch env.NO_PROXY = %q, want %q", v, "settings.internal,"+wantLoop)
+		}
+		// Child process must not set lowercase no_proxy that would shadow settings.json's NO_PROXY in Bun.
+		if got := envVals("no_proxy"); len(got) != 0 {
+			t.Fatalf("child env set no_proxy=%v which shadows launch env.NO_PROXY in Bun", got)
+		}
+	})
+
+	// 6. Non-loopback gateway address leaves NO_PROXY untouched.
+	t.Run("non-loopback gateway untouched", func(t *testing.T) {
+		t.Setenv("MAGPIE_ADDR", "172.23.80.1:3425")
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+		t.Setenv("NO_PROXY", "corp.internal")
+		t.Setenv("no_proxy", "")
+		if _, err := runOut(t, "claude", "run"); err != nil {
+			t.Fatal(err)
+		}
+		if got := envVals("NO_PROXY"); !slices.Equal(got, []string{"corp.internal"}) {
+			t.Fatalf("non-loopback gateway modified NO_PROXY = %v, want [corp.internal]", got)
+		}
+		if v, has := edit.GetJSON(agent.ClaudeLaunchPath(), "env.NO_PROXY"); has {
+			t.Fatalf("non-loopback gateway set launch env.NO_PROXY = %q", v)
+		}
+	})
+}

@@ -173,3 +173,120 @@ func TestDimRun(t *testing.T) {
 		t.Fatalf("off magpie: %v %v", args, envOf("DIM_API_KEY"))
 	}
 }
+
+// Sibling launchers (`magpie agy run`, `magpie dim run`, and plugin launch
+// agents routed through startRun) merge loopback hosts into NO_PROXY /
+// no_proxy when the gateway is loopback, keep plain/off-magpie runs and
+// non-loopback gateways untouched.
+func TestStartRunLoopbackNoProxy(t *testing.T) {
+	home := helpHome(t)
+	settings := filepath.Join(home, ".gemini", "antigravity-cli", "magpie-settings.json")
+	os.MkdirAll(filepath.Dir(settings), 0o755)
+	os.WriteFile(settings, []byte(`{"model": "magpie/deepseek/pro", "modelProvider": "gemini"}`), 0o644)
+
+	var env []string
+	oldExec, oldLook := startExec, startLook
+	t.Cleanup(func() { startExec, startLook = oldExec, oldLook })
+	startExec = func(_, _ string, _, e []string) error {
+		env = e
+		return nil
+	}
+	startLook = func(b string) (string, error) { return filepath.Join(home, "bin", b), nil }
+	envVals := func(k string) []string {
+		var out []string
+		for _, kv := range env {
+			if key, val, ok := strings.Cut(kv, "="); ok && key == k {
+				out = append(out, val)
+			}
+		}
+		return out
+	}
+	const wantLoop = "127.0.0.1,localhost,::1,[::1]"
+
+	t.Run("agy empty NO_PROXY", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("no_proxy", "")
+		if _, err := runOut(t, "agy", "run", "-p", "hi"); err != nil {
+			t.Fatal(err)
+		}
+		if got := envVals("NO_PROXY"); !slices.Equal(got, []string{wantLoop}) {
+			t.Fatalf("NO_PROXY = %v, want [%s]", got, wantLoop)
+		}
+	})
+
+	t.Run("agy existing NO_PROXY", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+		t.Setenv("NO_PROXY", "corp.internal")
+		t.Setenv("no_proxy", "")
+		if _, err := runOut(t, "agy", "run"); err != nil {
+			t.Fatal(err)
+		}
+		if got := envVals("NO_PROXY"); !slices.Equal(got, []string{"corp.internal," + wantLoop}) {
+			t.Fatalf("NO_PROXY = %v, want [corp.internal,%s]", got, wantLoop)
+		}
+	})
+
+	t.Run("agy wildcard NO_PROXY", func(t *testing.T) {
+		t.Setenv("NO_PROXY", "*")
+		t.Setenv("no_proxy", "")
+		if _, err := runOut(t, "agy", "run"); err != nil {
+			t.Fatal(err)
+		}
+		if got := envVals("NO_PROXY"); !slices.Equal(got, []string{"*"}) {
+			t.Fatalf("NO_PROXY = %v, want [*]", got)
+		}
+	})
+
+	t.Run("agy lowercase no_proxy", func(t *testing.T) {
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("no_proxy", "corp.internal")
+		if _, err := runOut(t, "agy", "run"); err != nil {
+			t.Fatal(err)
+		}
+		got := envVals("no_proxy")
+		if len(got) == 0 {
+			got = envVals("NO_PROXY")
+		}
+		if !slices.Equal(got, []string{"corp.internal," + wantLoop}) {
+			t.Fatalf("no_proxy = %v, want [corp.internal,%s]", got, wantLoop)
+		}
+	})
+
+	t.Run("agy plain remote-control untouched", func(t *testing.T) {
+		t.Setenv("NO_PROXY", "corp.internal")
+		t.Setenv("no_proxy", "")
+		if _, err := runOut(t, "agy", "run", "remote-control"); err != nil {
+			t.Fatal(err)
+		}
+		if got := envVals("NO_PROXY"); !slices.Equal(got, []string{"corp.internal"}) {
+			t.Fatalf("plain run changed NO_PROXY = %v, want [corp.internal]", got)
+		}
+	})
+
+	t.Run("agy non-loopback gateway untouched", func(t *testing.T) {
+		t.Setenv("MAGPIE_ADDR", "172.23.80.1:3425")
+		t.Setenv("NO_PROXY", "corp.internal")
+		t.Setenv("no_proxy", "")
+		if _, err := runOut(t, "agy", "run"); err != nil {
+			t.Fatal(err)
+		}
+		if got := envVals("NO_PROXY"); !slices.Equal(got, []string{"corp.internal"}) {
+			t.Fatalf("non-loopback agy changed NO_PROXY = %v, want [corp.internal]", got)
+		}
+	})
+
+	t.Run("dim run merges loopback NO_PROXY", func(t *testing.T) {
+		file := filepath.Join(home, ".config", "magpie", "dim.json")
+		os.MkdirAll(filepath.Dir(file), 0o755)
+		os.WriteFile(file, []byte(`{"model": "magpie/deepseek/pro"}`), 0o644)
+		t.Setenv("NO_PROXY", "corp.internal")
+		t.Setenv("no_proxy", "")
+		if _, err := runOut(t, "dim", "run"); err != nil {
+			t.Fatal(err)
+		}
+		if got := envVals("NO_PROXY"); !slices.Equal(got, []string{"corp.internal," + wantLoop}) {
+			t.Fatalf("dim run NO_PROXY = %v, want [corp.internal,%s]", got, wantLoop)
+		}
+	})
+}

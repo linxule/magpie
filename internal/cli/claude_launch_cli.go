@@ -8,7 +8,9 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/claudecode"
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/update"
@@ -91,8 +93,10 @@ func claudeRun(args []string) error {
 		fmt.Fprintln(os.Stderr, "magpie: the gateway isn't running, so Claude Code's requests will fail: open magpie, or run `magpie serve`")
 	}
 	mark := agent.ClaudeLaunchBefore(home)
+	gw, _ := edit.GetJSON(path, "env.ANTHROPIC_BASE_URL")
+	env := netproxy.WithLoopbackNoProxy(os.Environ(), gw)
 	claudeLetGo()
-	runErr := claudeRunExec(bin, append([]string{"--settings", path}, args...), os.Environ())
+	runErr := claudeRunExec(bin, append([]string{"--settings", path}, args...), env)
 	if err := agent.ClaudeLaunchAfter(home, mark); err != nil {
 		fmt.Fprintln(os.Stderr, "magpie: putting your settings.json's model back:", err)
 	}

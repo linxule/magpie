@@ -336,3 +336,39 @@ func TestOlderVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeScienceEnvLoopbackNoProxy(t *testing.T) {
+	const wantLoop = "127.0.0.1,localhost,::1,[::1]"
+	valsOf := func(env []string, k string) []string {
+		var out []string
+		for _, kv := range env {
+			if key, val, ok := strings.Cut(kv, "="); ok && key == k {
+				out = append(out, val)
+			}
+		}
+		return out
+	}
+
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	if got := valsOf(scienceEnv("http://127.0.0.1:3425"), "NO_PROXY"); !slices.Equal(got, []string{wantLoop}) {
+		t.Fatalf("empty NO_PROXY: %v", got)
+	}
+
+	t.Setenv("NO_PROXY", "corp.internal")
+	if got := valsOf(scienceEnv("http://127.0.0.1:3425"), "NO_PROXY"); !slices.Equal(got, []string{"corp.internal," + wantLoop}) {
+		t.Fatalf("existing NO_PROXY: %v", got)
+	}
+	if got := valsOf(scienceEnv("http://172.23.80.1:3425"), "NO_PROXY"); !slices.Equal(got, []string{"corp.internal"}) {
+		t.Fatalf("non-loopback gateway changed NO_PROXY: %v", got)
+	}
+	if got := valsOf(scienceEnv(""), "NO_PROXY"); !slices.Equal(got, []string{"corp.internal"}) {
+		t.Fatalf("disconnect changed NO_PROXY: %v", got)
+	}
+
+	t.Setenv("NO_PROXY", "*")
+	if got := valsOf(scienceEnv("http://127.0.0.1:3425"), "NO_PROXY"); !slices.Equal(got, []string{"*"}) {
+		t.Fatalf("wildcard NO_PROXY: %v", got)
+	}
+}

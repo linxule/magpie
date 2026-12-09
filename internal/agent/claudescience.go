@@ -43,6 +43,7 @@ import (
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 )
 
@@ -264,10 +265,10 @@ func (h *scienceHost) writeMark(m scienceMark) error {
 	return os.WriteFile(h.mark(), b, 0o600)
 }
 
-// scienceEnv is magpie's environment with the variable set to gw, or
-// without it for "".
+// scienceEnv is magpie's environment with the variable set to gw (and
+// loopback merged into NO_PROXY when gw is loopback), or without it for "".
 func scienceEnv(gw string) []string {
-	env := make([]string, 0, len(os.Environ())+1)
+	env := make([]string, 0, len(os.Environ())+2)
 	for _, kv := range os.Environ() {
 		if k, _, _ := strings.Cut(kv, "="); !strings.EqualFold(k, scienceVar) {
 			env = append(env, kv)
@@ -275,6 +276,7 @@ func scienceEnv(gw string) []string {
 	}
 	if gw != "" {
 		env = append(env, scienceVar+"="+gw)
+		env = netproxy.WithLoopbackNoProxy(env, gw)
 	}
 	return env
 }
